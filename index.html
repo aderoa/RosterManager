@@ -8235,7 +8235,7 @@ function openSignModal(faName, isResign) {
       else if (window._signIsDraftPick) satDetail = "Not available for draft picks";
       else if (!exc.available) satDetail = "Not available — " + (exc.unavailNote || "team above 1st apron");
       else { satCls = ""; satDetail = exc.note || "Max 4yr · Bird max · Hard-caps at 1st apron"; }
-      h += `<div class="sign-exc-option ${satCls}"><div class="exc-name">${exc.name}</div><div class="exc-detail">${satDetail}</div></div>`;
+      h += `<div class="sign-exc-option ${satCls}" ${satCls === '' ? `onclick="selectSignException('${exc.name}', ${exc.potentialAmount || exc.remaining || exc.amount})"` : ''}><div class="exc-name">${exc.name}</div><div class="exc-detail">${satDetail}</div></div>`;
       continue;
     }
     // Bird rights: only show for re-signing own FAs, show best matching type
@@ -8654,7 +8654,7 @@ function selectSignPlayer(name) {
     if (exc.isSAT) {
       let satDetail = !exc.available ? ('Not available — ' + (exc.unavailNote || 'team above 1st apron')) : (exc.note || 'Max 4yr · Bird max · Hard-caps at 1st apron');
       let satCls = exc.available ? '' : 'unavailable';
-      excHtml += `<div class="sign-exc-option ${satCls}"><div class="exc-name">${exc.name}</div><div class="exc-detail">${satDetail}</div></div>`;
+      excHtml += `<div class="sign-exc-option ${satCls}" ${satCls === '' ? `onclick="selectSignException('${exc.name}', ${exc.potentialAmount || exc.remaining || exc.amount})"` : ''}><div class="exc-name">${exc.name}</div><div class="exc-detail">${satDetail}</div></div>`;
       continue;
     }
     if (exc.isBirdRights) continue; // Bird only for re-signs
