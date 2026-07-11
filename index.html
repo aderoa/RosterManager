@@ -1451,6 +1451,21 @@ function fmtTVFull(n) {
   return fmtMoneyFull(n);
 }
 
+let TEAM_EXCEPTIONS = {};   // per-team MLE/BAE availability from Sheet1 (cols DY-EH)
+async function loadTeamExceptions() {
+  TEAM_EXCEPTIONS = {};
+  try {
+    const txt = await fetchTextWithRetry('https://hoopsmatic.com/api/rm-exceptions', { label: 'Exceptions' });
+    const rows = parseCSV(txt);
+    // range DY:EH -> col 0=team, 3=MLE TYPE (EB), 4=MLE (EC), 9=BAE (EH)
+    for (let i = 1; i < rows.length; i++) {
+      const r = rows[i]; const team = (r[0] || '').trim();
+      if (!team) continue;
+      TEAM_EXCEPTIONS[team] = { mleType: (r[3] || '').trim(), mleAmount: parseMoney(r[4]), bae: parseMoney(r[9]) };
+    }
+  } catch (e) { console.warn('[Exceptions] load failed', e); }
+}
+
 async function fetchData() {
   try {
     return await fetchTextWithRetry('https://hoopsmatic.com/api/rm-roster', { label: 'Roster' });
@@ -2266,6 +2281,29 @@ function calcCapSheet(team) {
   } else {
     exceptions.push({ name: 'BAE', amount: T.bae, available: false, unavailNote: 'Team has cap space' });
   }
+  // --- Sheet-driven MLE/BAE (Sheet1 cols DY-EH): the sheet is the source of truth for which
+  //     MLE (type + amount) and BAE each team has. Overrides the cap-based guesses above. ---
+  const sheetExc = TEAM_EXCEPTIONS[STATE.team];
+  if (sheetExc) {
+    const mleName = { 'non-taxpayer': 'Non-Tax MLE', 'taxpayer': 'Tax MLE', 'room': 'Room MLE' }[(sheetExc.mleType || '').toLowerCase()] || null;
+    for (let i = exceptions.length - 1; i >= 0; i--) {
+      if (['Non-Tax MLE', 'Tax MLE', 'Room MLE', 'BAE'].includes(exceptions[i].name)) exceptions.splice(i, 1);
+    }
+    for (const nm of ['Room MLE', 'Non-Tax MLE', 'Tax MLE']) {
+      if (nm === mleName) {
+        exceptions.push({ name: nm, amount: sheetExc.mleAmount, available: sheetExc.mleAmount > 0,
+          hardCapNote: nm === 'Non-Tax MLE' ? '⚠️ Hard-caps team at 1st apron' : (nm === 'Tax MLE' ? '⚠️ Hard-caps team at 2nd apron' : undefined),
+          unavailNote: sheetExc.mleAmount > 0 ? undefined : 'No MLE remaining' });
+      } else {
+        exceptions.push({ name: nm, amount: 0, available: false, unavailNote: mleName ? ('Team has the ' + mleName) : 'Not available for this team' });
+      }
+    }
+    const baeAmt = sheetExc.bae || 0;
+    exceptions.push({ name: 'BAE', amount: baeAmt, available: baeAmt > 0,
+      hardCapNote: baeAmt > 0 ? '⚠️ Hard-caps team at 1st apron' : undefined,
+      unavailNote: baeAmt > 0 ? undefined : 'Not available for this team' });
+  }
+
   exceptions.push({ name: 'Minimum', amount: MIN_SALARY_BY_YOS[MIN_SALARY_BY_YOS.length - 1], available: true, isMinimum: true, note: 'YOS-based salary' });
   // Two-Way: up to 3 two-way contracts per team (don't count against cap)
   // Only count players actually under two-way contract, not two-way free agents
@@ -9559,7 +9597,7 @@ async function init() {
   document.getElementById('loadingState').style.display = 'block';
   renderTeamDropdown();
 
-  const [csv] = await Promise.all([fetchData(), fetchDraftPicks(), fetchContracts(), fetchTradeValues(), fetchHolds()]);
+  const [csv] = await Promise.all([fetchData(), fetchDraftPicks(), fetchContracts(), fetchTradeValues(), fetchHolds(), loadTeamExceptions()]);
   if (!csv) {
     const msg = '<div style="text-align:center;padding:2rem">' +
       '<p style="color:var(--red);margin-bottom:1rem">Couldn\'t load roster data. The data source may be busy — this usually clears in a moment.</p>' +
