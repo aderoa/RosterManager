@@ -1308,13 +1308,9 @@ let teamDraftPicks = {}; // abbrev -> [{prospect, draftRnk, capHold}]
 let allProspects = []; // all prospect names from Draft Predictor
 let allPickSlots = {}; // pickSlot# -> {team (abbrev), defaultProspect}
 let contractsMap = {}; // playerName -> { yrs: [{sal, ch, st},...], totG }
-let tradeValueMap = {}; // playerName (lowercase) -> trade value ($) = realValue + bonus
-let realValueMap = {}; // playerName (lowercase) -> real value ($) = baseTV only (no bonus)
+let tradeValueMap = {}; // playerName (lowercase) -> Real Value ($), from the server
+let realValueMap = {}; // playerName (lowercase) -> the same Real Value ($)
 let maxPlayerSet = new Set(); // playerName (lowercase) -> is a "Max Player" by real value
-let watermarkMap = {}; // playerName (lowercase) -> watermark score
-let shootingMap = {}; // playerName -> shooting penalty value (from Sheet3)
-let usgMap = {}; // playerName -> USG_PCT (from Sheet3 col X)
-let defenseMap = {}; // playerName -> SC/MPG ratio (from defense API)
 let preLotteryOrder = []; // team abbrevs in standings order (worst to best)
 let prospectBioMap = {}; // name → { birthDate, country, position }
 let combineStatusMap = {}; // name → { dc: bool, gl: bool } — combine invitations
@@ -1417,7 +1413,6 @@ function loadState(team) {
 
 // ======================== DATA LOADING ========================
 // Sheet3 column map (TV data) — single source of truth for column positions
-const S3 = { TEAM:0, PLAYER:1, RAT365:2, SALARY:3, BIRTHDAY:4, YEAR:6, HIST_PLAYER:7, HIST_RAT:8, HIST_GP:9, SHOOT_PLAYER:12, SHOOTING:17, EXP:19, DRAFT:20, USG_PLAYER:22, USG_PCT:23 };
 
 function parseMoney(s) {
   if (!s) return 0;
@@ -1657,169 +1652,35 @@ async function fetchContracts() {
   } catch(e) { console.warn('[Contracts] Failed:', e); }
 }
 
+// The finished Real Values, worked out on hoopsmatic.com's server every hour: the same numbers as
+// hoopsmatic.com/real-value, and none of the calculation here. If that address does not answer, the
+// day's saved copy (/api/rv-snapshot).
 async function fetchTradeValues() {
   tradeValueMap = {};
   realValueMap = {};
   maxPlayerSet = new Set();
-  watermarkMap = {};
-  shootingMap = {};
-  usgMap = {};
-  defenseMap = {};
+  const put = (name, value) => {
+    if (!name || typeof value !== 'number' || !(value > 0)) return;
+    tradeValueMap[name.toLowerCase()] = value;
+    realValueMap[name.toLowerCase()] = value;
+  };
   try {
-    // Trade value is required (retried on transient failure); defense + Real Value
-    // snapshots are optional enrichments fetched in parallel.
-    const [txt, defRes, rvRes] = await Promise.all([
-      fetchTextWithRetry('https://hoopsmatic.com/api/rm-tv', { label: 'TradeValue' }),
-      fetch('/api/defense-cache').catch(() => null),
-      fetch('/api/rv-snapshot').catch(() => null)
-    ]);
-      const rows = parseCSV(txt);
-      const roster = [], historical = []; let todayStr = null;
-      for (const row of rows.slice(1)) {
-        while (row.length < 24) row.push('');
-        if (row[18] && !todayStr) todayStr = row[18];
-        if (row[S3.TEAM] && row[S3.PLAYER]) roster.push({ player: row[S3.PLAYER].trim(), rat365: parseFloat(row[S3.RAT365])||0, salary: parseMoney(row[S3.SALARY]), birthday: row[S3.BIRTHDAY]||'', draftPick: parseInt(row[S3.DRAFT])||null });
-        if (row[S3.YEAR] && row[S3.HIST_PLAYER]) { const g = parseInt(row[S3.HIST_GP])||0; if (g > 0) historical.push({ year: row[S3.YEAR], player: row[S3.HIST_PLAYER].trim(), totalRat: parseFloat(row[S3.HIST_RAT].replace(/,/g,''))||0, games: g }); }
-        if (row[S3.SHOOT_PLAYER] && row[S3.SHOOTING]) { const sv = parseFloat(row[S3.SHOOTING]); if (!isNaN(sv) && sv > 0) shootingMap[row[S3.SHOOT_PLAYER].trim()] = sv; }
-        if (row[S3.USG_PLAYER] && row[S3.USG_PCT]) { const uv = parseFloat(row[S3.USG_PCT]); if (!isNaN(uv) && uv > 0) usgMap[row[S3.USG_PLAYER].trim()] = uv; }
-      }
-      // Parse defense SC/MPG from cache (simple {name: value} map)
-      if (defRes && defRes.ok) {
-        try {
-          const defMap = await defRes.json();
-          Object.assign(defenseMap, defMap);
-          console.log(`[Defense] Loaded ${Object.keys(defenseMap).length} players from cache`);
-        } catch(e) { console.warn('[Defense] Parse error:', e); }
-      }
-      const playerHist = {}; for (const h of historical) { const k = h.player.toLowerCase(); if (!playerHist[k]) playerHist[k] = []; playerHist[k].push(h); }
-      const WEIGHTS = {'2025-26':1.0,'2024-25':0.6,'2023-24':0.36,'2022-23':0.216,'2021-22':0.1296};
-      const EXPECTED = {'2021-22':82,'2022-23':82,'2023-24':82,'2024-25':82,'2025-26':82};
-      // Match standalone v3.4 formula exactly
-      const EXPONENT=3.2, KNEE=14000, BETA=0.8, MAX_MULT=2.5, MIN_PCT=0.25;
-      const WM_W=0.92, RAT_W=0.08, AGE_BONUS=0.85, OLD_TH=35, OLD_PEN=0.03;
-      const GP_AGE_TH=28, GP_AGE_DECAY=0.12;
-      const POT_MAX=25e6, DRAFT_DECAY=0.05, AGE_DECAY_POT=0.5, MIN_ROOKIE_AGE=18.82, MAX_POT_AGE=25;
-      function softScore(r) { const s = Math.pow(Math.max(r,0), EXPONENT); return s / (1.0 + s / KNEE); }
-      function gpCorr(perGame, exp, games, age) {
-        const pct = games / exp;
-        if (pct < MIN_PCT) return perGame;
-        let rawMult = Math.max(1.0, Math.min(MAX_MULT, Math.pow(exp/games, BETA)));
-        if (age !== null && age > GP_AGE_TH) {
-          const fade = Math.exp(-GP_AGE_DECAY * (age - GP_AGE_TH));
-          return perGame * (1.0 + (rawMult - 1.0) * fade);
-        }
-        return perGame * rawMult;
-      }
-      // Compute watermark with injury protection and GP age fade
-      for (const p of roster) {
-        const hist = playerHist[p.player.toLowerCase()]||[]; let num=0, den=0, priorNum=0, priorDen=0;
-        for (const h of hist) { const w = WEIGHTS[h.year]||0; if (w<=0||h.games<=0) continue;
-          let pg = h.totalRat/h.games; const exp = EXPECTED[h.year]||82;
-          pg = gpCorr(pg, exp, h.games, p.age);
-          num += pg*w*h.games; den += w*h.games;
-          if (h.year !== '2025-26') { priorNum += pg*w*h.games; priorDen += w*h.games; }
-        }
-        const fullWM = den > 0 ? num/den : 0; const priorWM = priorDen > 0 ? priorNum/priorDen : 0;
-        if (priorDen > 0 && fullWM < priorWM * 0.95) { const dropPct = 1-(fullWM/priorWM); const boost = dropPct > 0.20 ? 1.0+dropPct*0.12 : 1.0; p.watermark = priorWM * boost; } else { p.watermark = fullWM; }
-        watermarkMap[p.player.toLowerCase()] = p.watermark;
-        const cur = hist.filter(h => h.year==='2025-26'); const cg = cur.reduce((s,h) => s+h.games, 0);
-        if (cg > 0 && cg/82 >= MIN_PCT) {
-          const rawMult = Math.max(1.0, Math.min(MAX_MULT, Math.pow(82/cg, BETA)));
-          if (p.age !== null && p.age > GP_AGE_TH) {
-            const fade = Math.exp(-GP_AGE_DECAY * (p.age - GP_AGE_TH));
-            p.rat365adj = p.rat365 * (1.0 + (rawMult - 1.0) * fade);
-          } else { p.rat365adj = p.rat365 * rawMult; }
-        } else { p.rat365adj = p.rat365; }
-      }
-      // Age multiplier
-      const pd = s => { if (!s) return null; const p = s.split('/'); return p.length===3 ? new Date(+p[2],+p[0]-1,+p[1]) : null; };
-      const today = pd(todayStr)||new Date(); const ages = [];
-      for (const p of roster) { const bd = pd(p.birthday); p.age = bd ? (today-bd)/(365.25*864e5) : null; if (p.age) ages.push(p.age); }
-      const avgAge = ages.length > 0 ? ages.reduce((a,b)=>a+b,0)/ages.length : 26;
-      const maxDev = Math.max(1, avgAge - Math.min(...ages));
-      for (const p of roster) {
-        if (p.age!==null && p.age < avgAge) p.ageMult = 1.0 + AGE_BONUS*(avgAge-p.age)/maxDev;
-        else if (p.age!==null && p.age >= OLD_TH) p.ageMult = Math.max(0.5, 1.0-OLD_PEN*(p.age-OLD_TH));
-        else p.ageMult = 1.0;
-      }
-      // Injury protection for rat365adj
-      for (const p of roster) { if (p.rat365adj < p.watermark * 0.5) p.rat365adj = p.watermark; }
-      // Shooting penalty from Sheet3
-      for (const p of roster) { p.shootingPenalty = (shootingMap[p.player]||0) * 2; p.shootingMult = 1 - p.shootingPenalty; }
-      // Defense SC/MPG: additive bonus to watermark (±3 pts, compounds through 3.2 exponent)
-      const DEF_MAX_BONUS = 1.5;
-      const defVals = Object.values(defenseMap); const defAvg = defVals.length ? defVals.reduce((s,v)=>s+v,0)/defVals.length : 0;
-      for (const p of roster) { const pd2 = defenseMap[p.player]||0; p.defenseAdj = (defAvg>0 && pd2>0) ? Math.max(-DEF_MAX_BONUS, Math.min(DEF_MAX_BONUS, (pd2-defAvg)/defAvg*DEF_MAX_BONUS)) : 0; p.watermark += p.defenseAdj; p.rat365adj += p.defenseAdj; }
-      // Top-20 RAT 365 production bonus
-      const TOP20_TIERS = [{from:1,to:5,bonus:1.5},{from:6,to:10,bonus:1.2},{from:11,to:15,bonus:1.0},{from:16,to:20,bonus:0.8}];
-      const rat365Sorted = [...roster].sort((a,b) => (b.rat365||0) - (a.rat365||0));
-      for (let i = 0; i < Math.min(20, rat365Sorted.length); i++) { const p = rat365Sorted[i]; const tier = TOP20_TIERS.find(t => (i+1)>=t.from && (i+1)<=t.to); if (tier) { p.top20Bonus = tier.bonus; p.watermark += tier.bonus; p.rat365adj += tier.bonus; } }
-      // Offensive creation index: USG% × RAT365
-      const CREATION_TIERS = [{from:1,to:5,bonus:1.2},{from:6,to:10,bonus:0.9},{from:11,to:20,bonus:0.6},{from:21,to:30,bonus:0.3}];
-      const creationSorted = [...roster].filter(p => (usgMap[p.player]||0) > 0 && p.rat365 >= 8).map(p => ({...p, _ci: (usgMap[p.player]||0) * p.rat365})).sort((a,b) => b._ci - a._ci);
-      for (let i = 0; i < Math.min(30, creationSorted.length); i++) { const cp = creationSorted[i]; const tier = CREATION_TIERS.find(t => (i+1)>=t.from && (i+1)<=t.to); if (tier) { const p = roster.find(r => r.player === cp.player); if (p) { p.creationBonus = tier.bonus; p.watermark += tier.bonus; p.rat365adj += tier.bonus; } } }
-      // Real value: softScore blend × age × shooting, renormalize to pool
-      const tSP = roster.reduce((s,p)=>s+p.salary,0);
-      const tWM = roster.reduce((s,p)=>s+softScore(p.watermark),0);
-      const tRAT = roster.reduce((s,p)=>s+softScore(p.rat365adj),0);
-      for (const p of roster) {
-        const tvWM = tWM>0 ? (softScore(p.watermark)/tWM)*tSP : 0;
-        const tvRAT = tRAT>0 ? (softScore(p.rat365adj)/tRAT)*tSP : 0;
-        p.tvWithAge = (WM_W*tvWM + RAT_W*tvRAT) * p.ageMult * p.shootingMult;
-      }
-      const tWA = roster.reduce((s,p)=>s+p.tvWithAge,0);
-      for (const p of roster) {
-        const baseTV = tWA>0 ? Math.round((p.tvWithAge/tWA)*tSP) : 0; let bonus = 0;
-        if (p.age!==null && p.age<MAX_POT_AGE && p.draftPick && p.draftPick>=1 && p.draftPick<=60) {
-          bonus = Math.round(POT_MAX * Math.exp(-DRAFT_DECAY*(p.draftPick-1)) * Math.exp(-AGE_DECAY_POT*Math.max(0,p.age-MIN_ROOKIE_AGE)));
-        }
-        tradeValueMap[p.player.toLowerCase()] = baseTV+bonus;
-        realValueMap[p.player.toLowerCase()] = baseTV;
-      }
-      // Renormalize so total TV = salary pool (potential bonuses inflate the total)
-      const rawTotal = Object.values(tradeValueMap).reduce((s,v) => s+v, 0);
-      if (rawTotal > 0) {
-        const normFactor = tSP / rawTotal;
-        for (const key of Object.keys(tradeValueMap)) {
-          tradeValueMap[key] = Math.round(tradeValueMap[key] * normFactor);
-          realValueMap[key] = Math.round(realValueMap[key] * normFactor);
-        }
-      }
-      // Override with authoritative Real Values from the HoopsMatic RV snapshot if available
-      // This keeps RM always in sync with the Real Value page (single source of truth)
-      console.log('[TV] rvRes status:', rvRes ? `ok=${rvRes.ok}, status=${rvRes.status}` : 'null');
-      if (rvRes && rvRes.ok) {
-        try {
-          const snapData = await rvRes.json();
-          console.log('[TV] snapshot keys:', Object.keys(snapData));
-          console.log('[TV] today exists:', !!snapData.today, 'yesterday exists:', !!snapData.yesterday);
-          const rvData = snapData.today || snapData.yesterday;
-          if (rvData) {
-            const sampleKeys = Object.keys(rvData).filter(k => !k.startsWith('_')).slice(0, 3);
-            console.log('[TV] Sample data:', sampleKeys.map(k => `${k}: ${JSON.stringify(rvData[k])}`).join(' | '));
-            let overrideCount = 0;
-            for (const [name, val] of Object.entries(rvData)) {
-              if (name.startsWith('_')) continue;
-              if (val && typeof val.tv === 'number' && val.tv > 0) {
-                const key = name.toLowerCase();
-                tradeValueMap[key] = val.tv;
-                realValueMap[key] = val.tv;
-                overrideCount++;
-              }
-            }
-            console.log(`[TV] Overrode ${overrideCount} values from Real Value snapshot`);
-          } else {
-            console.warn('[TV] No today/yesterday snapshot data available');
-          }
-        } catch(e) { console.warn('[TV] RV snapshot parse error:', e); }
-      }
-      // Use Real Value as-is (no cap growth scaling) — matches TV page exactly
-      // "Max Player" = Real Value exceeds 25% of 2025-26 cap (max contract threshold)
-      const maxSalaryThreshold = THRESHOLDS['2025-2026'].cap * 0.25;
-      for (const key of Object.keys(tradeValueMap)) {
-        if (tradeValueMap[key] > maxSalaryThreshold) maxPlayerSet.add(key);
-      }
-      console.log(`[TV] Loaded ${Object.keys(tradeValueMap).length} real values, ${maxPlayerSet.size} max players`);
+    try {
+      const { realValue } = JSON.parse(await fetchTextWithRetry('https://hoopsmatic.com/api/rm-ratings', { label: 'RealValue' }));
+      const name = realValue.cols.indexOf('player'), value = realValue.cols.indexOf('value');
+      if (name < 0 || value < 0) throw new Error('unexpected columns');
+      for (const row of realValue.rows) put(row[name], row[value]);
+    } catch (e) {
+      console.warn('[TV] using the saved copy:', e.message);
+      const snap = JSON.parse(await fetchTextWithRetry('https://hoopsmatic.com/api/rv-snapshot', { label: 'RealValue saved copy' }));
+      for (const [name, p] of Object.entries(snap.today || snap.yesterday || {})) if (p) put(name, p.tv);
+    }
+    // "Max Player" = Real Value exceeds 25% of 2025-26 cap (max contract threshold)
+    const maxSalaryThreshold = THRESHOLDS['2025-2026'].cap * 0.25;
+    for (const key of Object.keys(tradeValueMap)) {
+      if (tradeValueMap[key] > maxSalaryThreshold) maxPlayerSet.add(key);
+    }
+    console.log(`[TV] Loaded ${Object.keys(tradeValueMap).length} real values, ${maxPlayerSet.size} max players`);
   } catch(e) { console.warn('[TV] Failed:', e); }
 }
 
@@ -1928,7 +1789,6 @@ function parseAllPlayers(csv) {
       tv: tradeValueMap[name.toLowerCase()] || 0,
       realValue: realValueMap[name.toLowerCase()] || 0,
       isMaxPlayer: maxPlayerSet.has(name.toLowerCase()),
-      wm: watermarkMap[name.toLowerCase()] || 0,
       yos: (window._yosMap && window._yosMap[name] !== undefined) ? window._yosMap[name] : (contractsMap[name]?.yos ?? null),
       isRFA: false // set below
     });
@@ -1996,7 +1856,7 @@ function applyHolds() {
       name: h.player, team: h.team, sal26: 0, ch26: 0, st26: '', sal27: 0, ch27: 0, st27: '',
       exception: '', logo: '', headshot: '', pos: '', age: '', end: 0, totalGuar: 0, tradeKicker: 0,
       category: 'free_agent', capHold: h.capHold, extEligible: '', rat365: 0, isTwoWay: false,
-      tv: 0, realValue: 0, isMaxPlayer: false, wm: 0, yos: null, isRFA: false,
+      tv: 0, realValue: 0, isMaxPlayer: false, yos: null, isRFA: false,
       fromHoldsSheet: true, isStandingHold: true
     });
   }
@@ -6591,7 +6451,7 @@ function buildAGMContext() {
     rosterSummary.push({
       name: p.name, pos: p.pos, age: p.age, 
       salary: p.sal27 || p.sal26, rat: p.rat365,
-      tv: p.tv, wm: p.wm, realValue: p.realValue, category: p.category, exception: p.exception,
+      tv: p.tv, realValue: p.realValue, category: p.category, exception: p.exception,
       end: p.end, capHold: p.capHold, extEligible: p.extEligible,
       isTwoWay: p.isTwoWay, isMaxPlayer: p.isMaxPlayer
     });
